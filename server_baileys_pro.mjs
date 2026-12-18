@@ -246,11 +246,15 @@ const sendQueue = async.queue(async (task) => {
 const ALERT_DOWN_AFTER_MS = 30 * 60 * 1000;   // fora do ar há 30 min -> alerta
 const ALERT_REPEAT_MS = 6 * 60 * 60 * 1000;   // repete o alerta a cada 6h se continuar fora
 const ALERT_CONSECUTIVE_405 = 3;              // 3 erros 405 seguidos -> alerta imediato
-const health = {};          // sessionId -> { downSince, consecutive405, lastAlertAt, lastStatusCode }
+// Cai e volta toda hora: o alerta de "fora do ar há 30 min" nunca dispara, porque cada
+// reconexão zera o downSince. Contamos as quedas numa janela para pegar esse caso.
+const FLAP_WINDOW_MS = 30 * 60 * 1000;
+const FLAP_ALERT_DROPS = 6;                    // 6 quedas em 30 min -> alerta de instabilidade
+const health = {};          // sessionId -> { downSince, consecutive405, lastAlertAt, lastStatusCode, drops, lastFlapAlertAt }
 const pendingAlerts = [];   // alertas que não puderam ser enviados (admin fora do ar)
 
 function getHealth(sessionId) {
-    if (!health[sessionId]) health[sessionId] = { downSince: null, consecutive405: 0, lastAlertAt: 0, lastStatusCode: null };
+    if (!health[sessionId]) health[sessionId] = { downSince: null, consecutive405: 0, lastAlertAt: 0, lastStatusCode: null, drops: [], lastFlapAlertAt: 0 };
     return health[sessionId];
 }
 
@@ -312,6 +316,14 @@ function onSessionDown(sessionId, statusCode) {
     h.consecutive405 = statusCode === 405 ? h.consecutive405 + 1 : 0;
     if (h.consecutive405 === ALERT_CONSECUTIVE_405) {
         maybeAlertDown(sessionId, `${ALERT_CONSECUTIVE_405} erros 405 seguidos (WhatsApp recusando a versão do cliente). Pode ser preciso atualizar o Baileys.`);
+    }
+    const now = Date.now();
+    h.drops = h.drops.filter((t) => now - t < FLAP_WINDOW_MS);
+    h.drops.push(now);
+    if (h.drops.length >= FLAP_ALERT_DROPS && now - h.lastFlapAlertAt >= ALERT_REPEAT_MS) {
+        h.lastFlapAlertAt = now;
+        sendAdminMessage(`⚠️ ALERTA: a sessão *${sessionId}* caiu ${h.drops.length} vezes nos últimos ${formatDuration(FLAP_WINDOW_MS)} (último código: ${statusCode ?? 'desconhecido'}).
+Ela reconecta sozinha, mas os envios podem estar falhando. Veja o log do backend ([TRAVAMENTO], "Registro de sessão inchado").`);
     }
 }
 
@@ -413,6 +425,75 @@ async function syncGroups(sessionId, conn, attempt = 1) {
     }
 }
 
+// --- Registros de sessão inchados (causa das quedas em massa de 17-18/12/2026) ---
+// Cada contato tem um registro de criptografia (session-<id>.json) com as sessões Signal dele.
+// O libsignal só apaga sessões antigas quando DECIFRA com sucesso; o que é criado ao ENVIAR
+// ("Closing stale open session for new outgoing prekey bundle") e as decifragens que falham
+// ("Bad MAC") nunca limpam. Na WhatsAdmin um contato chegou a 420 sessões (426 KB): cada
+// mensagem dele que falhava testava as 420, uma a uma, travando o Node por mais de 30 s.
+// Travado, o Node não responde ao keep-alive e o WhatsApp derruba TODAS as contas (408).
+// Elas reconectavam, recebiam de novo a mesma mensagem e travavam outra vez, a cada ~80 s.
+// Aqui limitamos o registro ao mesmo teto que o libsignal usa (40): fica a sessão aberta e
+// as usadas mais recentemente; as descartadas são antigas e já fechadas.
+const MAX_SESSIONS_PER_RECORD = 40;
+
+function trimSessionRecord(record) {
+    const entries = Object.entries(record?._sessions || {});
+    if (entries.length <= MAX_SESSIONS_PER_RECORD) return null;
+    const recency = (s) => s?.indexInfo?.used || s?.indexInfo?.created || 0;
+    entries.sort(([, a], [, b]) => {
+        const aOpen = a?.indexInfo?.closed === -1;
+        const bOpen = b?.indexInfo?.closed === -1;
+        if (aOpen !== bOpen) return aOpen ? -1 : 1;
+        return recency(b) - recency(a);
+    });
+    return { ...record, _sessions: Object.fromEntries(entries.slice(0, MAX_SESSIONS_PER_RECORD)) };
+}
+
+function guardSessionRecords(sessionId, keys) {
+    const originalGet = keys.get.bind(keys);
+    const originalSet = keys.set.bind(keys);
+    const trimAll = (records) => {
+        const trimmed = {};
+        for (const [id, record] of Object.entries(records || {})) {
+            const t = trimSessionRecord(record);
+            if (!t) continue;
+            console.warn(`[${sessionId}] Registro de sessão inchado (${id}): ${Object.keys(record._sessions).length} sessões, reduzido para ${MAX_SESSIONS_PER_RECORD}.`);
+            records[id] = t;
+            trimmed[id] = t;
+        }
+        return trimmed;
+    };
+    keys.get = async (type, ids) => {
+        const data = await originalGet(type, ids);
+        if (type === 'session') {
+            const trimmed = trimAll(data);
+            if (Object.keys(trimmed).length) await originalSet({ session: trimmed });
+        }
+        return data;
+    };
+    keys.set = async (data) => {
+        if (data?.session) trimAll(data.session);
+        return originalSet(data);
+    };
+}
+
+// --- Monitor de travamento do Node ---
+// Mede o atraso do event loop. Se o processo ficar parado, o log mostra quanto tempo
+// (antes, a única pista eram as quedas 408 de todas as contas no mesmo milissegundo).
+const STALL_CHECK_MS = 1000;
+const STALL_WARN_MS = 3000;
+let stallLastTick = Date.now();
+setInterval(() => {
+    const now = Date.now();
+    const lag = now - stallLastTick - STALL_CHECK_MS;
+    stallLastTick = now;
+    if (lag >= STALL_WARN_MS) {
+        const mem = process.memoryUsage();
+        console.warn(`[TRAVAMENTO] O processo ficou ${(lag / 1000).toFixed(1)}s sem responder (heap ${Math.round(mem.heapUsed / 1048576)} MB, rss ${Math.round(mem.rss / 1048576)} MB).`);
+    }
+}, STALL_CHECK_MS).unref();
+
 // O sessionId vira nome de pasta (auth_info_<id>): só aceitamos caracteres seguros.
 function isValidSessionId(id) {
     return typeof id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(id);
@@ -457,6 +538,7 @@ async function startSession(sessionId) {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    guardSessionRecords(sessionId, state.keys);
 
     // --- Versão do WhatsApp Web (direto do web.whatsapp.com; ver getWaVersion) ---
     // Se a última queda foi 405 (versão rejeitada), força buscar de novo em vez de usar o cache.
@@ -538,7 +620,10 @@ async function startSession(sessionId) {
         if (!messages.length) return;
         const message = messages[0];
         const jid = message.key.remoteJid;
-        if (message.key.fromMe || !jid.endsWith('@g.us')) return;
+        if (message.key.fromMe || !jid?.endsWith('@g.us')) return;
+        // Grupo já conhecido: não pede os dados de novo ao WhatsApp (antes era a cada
+        // mensagem recebida, o que gerava "rate-overlimit" nas contas com muitos grupos).
+        if (Object.values(groupJidsCache).includes(jid)) return;
 
         try {
             const metadata = await conn.groupMetadata(jid);
@@ -799,4 +884,4 @@ process.on('uncaughtException', (err) => {
 app.listen(port, () => {
     console.log(`Servidor Node.js PRO (Baileys) rodando em http://localhost:${port}`);
     autoStartSavedSessions();
-});
+});
